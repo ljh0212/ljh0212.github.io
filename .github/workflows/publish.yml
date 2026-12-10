@@ -1,0 +1,105 @@
+name: Publish physics question bank
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: physics-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/cache@v4
+        with:
+          path: dist/bank/surfaces
+          key: physics-bank-v8-714d374948a0b2e4
+          restore-keys: physics-bank-
+      - name: Assemble and verify the complete bank
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          import hashlib, json, re, shutil, tarfile, time, urllib.request
+          base='https://physics-study-notes-2026.genxiaoyao.chatgpt.site'
+          bundle=Path('frontend-v8.tgz')
+          if hashlib.sha256(bundle.read_bytes()).hexdigest()!='19ed3c140f153fc0f020f6a886b7f62d8e8b415c69a498cce3de8723a6317ea2':
+              raise RuntimeError('Frontend bundle SHA256 mismatch')
+          release=Path('release').resolve()
+          release.mkdir(exist_ok=True)
+          with tarfile.open(bundle) as archive:
+              for member in archive.getmembers():
+                  if not (release/member.name).resolve().is_relative_to(release) or member.issym() or member.islnk():
+                      raise RuntimeError('Invalid archive member')
+              archive.extractall(release,filter='data')
+          dist=Path('dist')
+          dist.mkdir(exist_ok=True)
+          shutil.copytree(release/'site',dist,dirs_exist_ok=True)
+          manifest=json.loads((release/'bank-assets-manifest.json').read_text())
+          def download(url,maximum):
+              for attempt in range(5):
+                  try:
+                      request=urllib.request.Request(url,headers={'User-Agent':'PhysicsBankMigration/8.0'})
+                      with urllib.request.urlopen(request,timeout=60) as response:
+                          data=response.read(maximum+1)
+                      if len(data)>maximum:raise RuntimeError('Response larger than expected')
+                      return data
+                  except Exception:
+                      if attempt==4:raise
+                      time.sleep(min(2**attempt,8))
+          catalog=download(base+'/bank/catalog.json',25000000)
+          if hashlib.sha256(catalog).hexdigest()!=manifest['catalogSHA256']:
+              raise RuntimeError('Catalog SHA256 mismatch')
+          bank=dist/'bank'
+          bank.mkdir(exist_ok=True)
+          (bank/'catalog.json').write_bytes(catalog)
+          content=json.loads(catalog)
+          if content['stats']['unique_questions']!=8112:raise RuntimeError('Unexpected bank count')
+          surfaces=bank/'surfaces'
+          surfaces.mkdir(exist_ok=True)
+          expected={f['name']:f for f in manifest['files']}
+          referenced={p['image'].rsplit('/',1)[-1] for i in content['items'] for p in i.get('pages',[i])}
+          if referenced-set(expected):raise RuntimeError('Missing referenced images')
+          def transfer(f):
+              name=f['name']
+              if not re.fullmatch(r'[A-Za-z0-9_.-]+\.webp',name):raise RuntimeError('Invalid image path')
+              target=surfaces/name
+              if target.is_file() and target.stat().st_size==f['bytes'] and hashlib.sha256(target.read_bytes()).hexdigest()==f['sha256']:
+                  return
+              data=download(base+'/bank/surfaces/'+name,f['bytes'])
+              if len(data)!=f['bytes'] or hashlib.sha256(data).hexdigest()!=f['sha256']:
+                  raise RuntimeError('Image SHA256 mismatch: '+name)
+              target.write_bytes(data)
+          with ThreadPoolExecutor(max_workers=20) as pool:
+              for count,done in enumerate(as_completed([pool.submit(transfer,f) for f in expected.values()]),1):
+                  done.result()
+                  if count%250==0:print('Verified images',count,'/',len(expected),flush=True)
+          # Do not carry unused cache objects into the public release.
+          for file in surfaces.iterdir():
+              if file.is_file() and file.name not in expected:file.unlink()
+          (dist/'.nojekyll').write_text('')
+          result={'questions':8112,'source_views':444,'images':len(expected),'referenced_images':len(referenced),'bytes':sum(f['bytes'] for f in expected.values()),'catalog_sha256':manifest['catalogSHA256']}
+          (dist/'release.json').write_text(json.dumps(result))
+          print(json.dumps(result),flush=True)
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - name: Publish website
+        id: deployment
+        uses: actions/deploy-pages@v4
